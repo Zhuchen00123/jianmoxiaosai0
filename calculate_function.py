@@ -1,101 +1,88 @@
-'''必看：此为根据模型写的计算函数，题目没给的几个参数处理：
-1.海运距离：欧洲是鹿特丹港到广州港的距离，东南亚是新加坡港到广州港的距离，单位km
-2.海运因子:即每公里每吨的CO2e，参考DEFRA的数据，取General cargo average=0.01321和Refrigerated cargo 分别计算冷藏食品和常温物品的海运碳排放
-3.非食品类的分类和比例：分为清洁品及洗护用品、清洁产品，占比分别为47.8%和52.2%，详见学长发的表格
-'''
-
+"""
+=============================================================================
+文件名称：calculate_function.py
+功能描述：基于生命周期评价 (LCA) 和温室气体核算体系构建的净碳减排量核心演算引擎。
+核心公式：E_net (净减排量) = E_avoid (避免排放量) - E_add (额外排放量)
+=============================================================================
+"""
 
 def calculate_net_co2e(
-        R_diverted=0.90,  # 废弃物转移率 (基准90%)
-        EF_food_avoid=2.7,  # 食品全生命周期避免因子
-        EF_cosmetic=4.0,  # 化妆品避免因子
-        EF_cleaner=2.0,  # 清洁产品避免因子
-        D_sea_eu=18150,  # 欧洲海运距离(km)
-        D_sea_sea=2800,  # 东南亚海运距离(km)
-        P_cosmetic=0.478  # 化妆品细分占比
-
+        R_diverted=0.90,     # 废弃物转移率 (Rd)：商品免于填埋或焚烧的成功转化比例
+        EF_food_avoid=2.7,   # 食品避免因子 (EFfa)：每公斤食品全生命周期的碳足迹 (kg CO2e/kg)
+        EF_cosmetic=4.0,     # 化妆品避免因子 (EFh)：高塑/化工类非食品的碳排基准
+        EF_cleaner=2.0,      # 清洁品避免因子 (EFc)：普通日化类非食品的碳排基准
+        D_sea_eu=18150,      # 欧洲进口航线距离 (km)：鹿特丹港至广州港
+        D_sea_sea=2800,      # 东南亚进口航线距离 (km)：新加坡港至广州港
+        P_cosmetic=0.478,    # 结构占比 (Ph)：非食品类中化妆品的实际业务占比
+        D_local=50,          # 空间参数 (Dlocal)：本地单次货运收集的往返里程 (km)
+        include_sea=True     # 逻辑开关：是否将跨国海运的范围三(Scope 3)碳排纳入核算边界
 ):
     """
-    碳减排核算核心函数 (支持敏感性分析调用)
-    返回包含所有关键中间物理量和最终净减排量的字典字典
+    计算并返回包含净减排量及各环节碳足迹中间物理量的字典。
     """
 
-    # ==========================================
-    # 1. 静态参数与比例设定
-    # ==========================================
-    M_food = 50000  # 食品总重(kg)
-    P_dairy = 0.30  # 冷藏食品(乳制品等)占比
-    P_ambient_food = 0.70  # 常温食品占比
+    # ---------------------------------------------------------
+    # 1. 静态业务规模与能耗基准设定 (常量区)
+    # ---------------------------------------------------------
+    M_food = 50000          # 年度处理食品总质量 (kg)
+    P_dairy = 0.30          # 冷链敏感型食品占比 (如乳制品，需冷链仓储与运输)
+    P_ambient_food = 0.70   # 常温食品占比 (如干货零食)
 
-    M_non_food = 10000  # 非食品总重(kg)
-    P_cleaner = 1.0 - P_cosmetic  # 清洁品细分占比
+    M_non_food = 10000      # 年度处理非食品总质量 (kg)
+    P_cleaner = 1.0 - P_cosmetic  # 清洁产品占比 (由化妆品占比推导补集)
 
-    P_eu = 0.10  # 欧洲进口比例
-    P_sea = 0.30  # 东南亚进口比例
+    P_eu = 0.10             # 欧洲高远距货源占比
+    P_sea = 0.30            # 东南亚近距货源占比
 
-    F_collect = 20  # 本地年度收集次数
-    D_local = 50  # 本地单次往返距离(km)
+    F_collect = 20          # 年度本地车队调度频次 (次/年)
+    EF_van = 0.2            # 小型燃油货车本地运输碳排因子 (kg CO2e/km)
+    EF_cold = 0.05          # 冷链仓储单位质量月度能耗碳排 (kg CO2e/kg)
 
-    EF_van = 0.2  # 货车碳排因子
-    EF_cold = 0.05  # 冷库能耗因子
-    EF_sea_container = 0.01612  # 常温海运因子
-    EF_sea_refrig = 0.01306  # 冷藏海运因子
+    # 国际海运碳排因子 (参考主流碳排放数据库，如 DEFRA)
+    EF_sea_container = 0.01612  # 常温散货集装箱海运因子 (kg CO2e/tonne.km)
+    EF_sea_refrig = 0.01306     # 冷藏温控集装箱海运因子 (kg CO2e/tonne.km)
 
-    # ==========================================
-    # 2. 避免排放量核算 (Avoided Emissions)
-    # ==========================================
-
-    # 【公式 1】：非食品类综合避免排放因子
-    # 数学表达：EF_nf_combo = Ph * EFh + Pc * EFc
-    # 业务逻辑：将结构未知的10000kg非食品，基于行业真实报告的比例进行加权，
-    #           得到一个能准确反映该批次商品高低塑料比例的综合碳排基准线。
+    # ---------------------------------------------------------
+    # 2. 避免排放量 (Avoided Emissions) 核算
+    # ---------------------------------------------------------
+    # 依据内部业务比例，计算非食品类的加权综合碳排因子 (期望值)
     EF_nf_combo = (P_cosmetic * EF_cosmetic) + (P_cleaner * EF_cleaner)
 
-    # 【公式 2】：系统总避免排放量
-    # 数学表达：E_avoid = Rd * [ (Mf * EFfa) + (Mnf * EFnf_combo) ]
-    # 业务逻辑：成功被转移免于废弃的商品总重量，乘以各自的全生命周期(LCA)碳排因子。
+    # 总避免排放量 = 成功转移的比例 * (食品总碳排 + 非食品总碳排)
     E_avoid = R_diverted * ((M_food * EF_food_avoid) + (M_non_food * EF_nf_combo))
 
-    # ==========================================
-    # 3. 额外排放量核算 (Additional Emissions)
-    # ==========================================
-
-    # 【公式 3】：本地收集物流额外排放
-    # 数学表达：E_local_transport = Fc * D_local * EF_van
-    # 业务逻辑：初创公司一年内派小型货车去各网点收集临期商品的行驶总里程碳排。
+    # ---------------------------------------------------------
+    # 3. 额外排放量 (Additional Emissions) 核算
+    # ---------------------------------------------------------
+    # A. 本地逆向物流碳排 = 收集次数 * 往返距离 * 车辆因子
     E_local_transport = F_collect * D_local * EF_van
 
-    # 【公式 4】：本地仓储能耗额外排放
-    # 数学表达：E_storage = M_food * EF_cold
-    # 业务逻辑：假设仅有食品类需要进入冷库储存，非食品类常温静置不产生额外温控能耗。
+    # B. 仓储静置能耗碳排 = 冷藏食品质量 * 冷库能耗因子 (假设非食品不耗能)
     E_storage = M_food * EF_cold
 
-    # 【公式 5】：跨国海运进口额外排放 (冷热分层加权)
-    # 数学表达：E_sea_import = [冷藏吨数 * 加权里程 * 冷藏因子] + [常温吨数 * 加权里程 * 常温因子]
-    # 业务逻辑：将进口商品先除以1000换算为吨。由于乳制品对温度敏感需走冷藏货船，
-    #           其余零食与日化走普通集装箱，因此进行分层核算以提高模型逼真度。
-    M_refrig_ton = (M_food * P_dairy) / 1000.0
-    M_ambient_ton = (M_food * P_ambient_food + M_non_food) / 1000.0
-    weighted_distance = (P_eu * D_sea_eu) + (P_sea * D_sea_sea)  # 进口货物加权平均航距
+    # C. 跨国海运碳排 (受控于 include_sea 开关)
+    if include_sea:
+        # 质量量纲换算：千克(kg) -> 吨(tonne)，以匹配海运因子单位
+        M_refrig_ton = (M_food * P_dairy) / 1000.0
+        M_ambient_ton = (M_food * P_ambient_food + M_non_food) / 1000.0
 
-    E_sea_import = (M_refrig_ton * weighted_distance * EF_sea_refrig) + \
-                   (M_ambient_ton * weighted_distance * EF_sea_container)
+        # 计算进口货物的加权平均远洋航距
+        weighted_distance = (P_eu * D_sea_eu) + (P_sea * D_sea_sea)
 
-    # 【公式 6】：系统总额外排放量
-    # 数学表达：E_add = E_local_transport + E_storage + E_sea_import
-    # 业务逻辑：汇总初创公司在本地运营、仓储保鲜以及跨国供应链引入环节产生的碳足迹总和。
+        # 分层精细核算：冷藏货柜排放 + 常温货柜排放
+        E_sea_import = (M_refrig_ton * weighted_distance * EF_sea_refrig) + \
+                       (M_ambient_ton * weighted_distance * EF_sea_container)
+    else:
+        E_sea_import = 0.0  # 若阻断海运链路，则该项碳排为0
+
+    # 系统总额外碳排损耗
     E_add = E_local_transport + E_storage + E_sea_import
 
-    # ==========================================
-    # 4. 净减排量核算与数据返回
-    # ==========================================
-
-    # 【公式 7】：最终净碳减排量
-    # 数学表达：E_net = E_avoid - E_add
-    # 业务逻辑：宏观环保收益减去微观运营损耗，得到该商业模式对环境的真实净贡献值。
+    # ---------------------------------------------------------
+    # 4. 净环境收益计算与数据返回
+    # ---------------------------------------------------------
     E_net = E_avoid - E_add
 
-    # 返回字典格式完全遵循接口规范
     return {
         "E_net": E_net,
         "E_avoid": E_avoid,
@@ -106,11 +93,20 @@ def calculate_net_co2e(
         "EF_nf_combo": EF_nf_combo
     }
 
-
-# ==========================================
-# 调试代码：验证返回的字典数据
-# ==========================================
+# ==============================================================================
+# 调试与执行中枢 (独立运行时才会触发，被其他文件 import 时自动隐藏)
+# ==============================================================================
 if __name__ == "__main__":
-    result_dict = calculate_net_co2e()
-    for key, value in result_dict.items():
-        print(f"{key:<15}: {value:>12.2f}")
+    print("【系统调试】开始执行基石核算引擎验证...\n")
+
+    print("场景 1: 包含跨国海运全球供应链 (include_sea=True)")
+    res_global = calculate_net_co2e(include_sea=True)
+    for key, value in res_global.items():
+        print(f"  {key:<15}: {value:>12.2f} kg CO2e")
+
+    print("-" * 45)
+
+    print("场景 2: 纯本土化采购供应链 (include_sea=False)")
+    res_local = calculate_net_co2e(include_sea=False)
+    for key, value in res_local.items():
+        print(f"  {key:<15}: {value:>12.2f} kg CO2e")
